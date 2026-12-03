@@ -21,6 +21,8 @@ SUPPORTED = re.compile(
 # أفضل جودة أولاً (h264 عشان يشتغل في تليجرام)، وبعدها نقلل الجودة لو الحجم كبير
 BEST = "bv*[vcodec^=avc1]+ba[ext=m4a]/b[vcodec^=avc1]/bv*+ba/b"
 LADDER = [None, 720, 480, 360, 240]
+# للفيديوهات الطويلة: نسخة صغيرة H.264 (من غير AV1/VP9) وبنقسمها أجزاء
+LONG = "sd/b[height<=480][vcodec!*=av01][vcodec!*=vp09]/bv*[height<=360][vcodec^=avc1]+ba/w[ext=mp4]/w"
 
 logging.basicConfig(level=logging.INFO)
 log = logging.getLogger("vidbot")
@@ -55,6 +57,22 @@ def fmt_for(height):
     return (f"bv*{h}[vcodec^=avc1]+ba[ext=m4a]/b{h}[vcodec^=avc1]/bv*{h}+ba/b{h}/w")
 
 
+def pick_video(outdir):
+    """يرجع الملف اللي فيه فيديو فعلاً (مش صوت بس)، وإلا None."""
+    import subprocess
+    for f in sorted(os.listdir(outdir)):
+        if f.endswith((".part", ".ytdl")):
+            continue
+        p = os.path.join(outdir, f)
+        r = subprocess.run(["ffprobe", "-v", "error", "-select_streams", "v:0", "-show_entries",
+                            "stream=codec_name", "-of", "csv=p=0", p],
+                           capture_output=True, text=True)
+        if r.stdout.strip():
+            return p
+        log.info("skipping file without video stream: %s", f)
+    return None
+
+
 def download_sync(url, outdir):
     """يرجع (مسار الملف، معلومات) أو يرمي استثناء."""
     last_err = None
@@ -68,7 +86,7 @@ def download_sync(url, outdir):
             "noplaylist": True,
             "quiet": True,
             "no_warnings": True,
-            "max_filesize": 400 * 1024 * 1024,
+            "max_filesize": 150 * 1024 * 1024,
             "socket_timeout": 30,
             "retries": 3,
         }
@@ -79,15 +97,34 @@ def download_sync(url, outdir):
                 info = ydl.extract_info(url, download=True)
         except Exception as e:
             last_err = e
-            if height is None:
-                raise
+            log.info("ladder %s failed: %s", height, str(e)[:150])
             continue
-        files = [f for f in os.listdir(outdir) if not f.endswith((".part", ".ytdl"))]
-        if not files:
+        path = pick_video(outdir)
+        if not path:
             continue
-        path = os.path.join(outdir, files[0])
         if os.path.getsize(path) <= MAX_BYTES:
             return path, info, height
+    # فيديو طويل/كبير: ننزل نسخة H.264 صغيرة وبنقسمها أجزاء
+    for f in os.listdir(outdir):
+        os.remove(os.path.join(outdir, f))
+    opts = {
+        "format": LONG,
+        "merge_output_format": "mp4",
+        "outtmpl": os.path.join(outdir, "v.%(ext)s"),
+        "noplaylist": True,
+        "quiet": True,
+        "no_warnings": True,
+        "max_filesize": 400 * 1024 * 1024,
+        "socket_timeout": 30,
+        "retries": 3,
+    }
+    if COOKIES:
+        opts["cookiefile"] = COOKIES
+    with yt_dlp.YoutubeDL(opts) as ydl:
+        info = ydl.extract_info(url, download=True)
+    found = pick_video(outdir)
+    if found:
+        return found, info, None
     if last_err:
         raise last_err
     raise TooBig()
@@ -132,6 +169,33 @@ class TooBig(Exception):
     pass
 
 
+async def split_video(path, outdir):
+    """يقسم فيديو كبير لأجزاء كل جزء أقل من 50MB (من غير إعادة ترميز)."""
+    p = await asyncio.create_subprocess_exec(
+        "ffprobe", "-v", "error", "-show_entries", "format=duration,size", "-of", "default=nw=1",
+        path, stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.DEVNULL)
+    out, _ = await p.communicate()
+    kv = dict(l.split("=", 1) for l in out.decode().split() if "=" in l)
+    try:
+        dur, size = float(kv["duration"]), float(kv["size"])
+    except (KeyError, ValueError):
+        raise TooBig()
+    n = int(size // (MAX_BYTES * 0.75)) + 1
+    if n > 12 or dur <= 0:
+        raise TooBig()
+    seg = max(20, int(dur / n) + 2)
+    await run_ffmpeg("-i", path, "-map", "0", "-c", "copy", "-f", "segment",
+                     "-segment_time", str(seg), "-reset_timestamps", "1",
+                     "-segment_format_options", "movflags=+faststart",
+                     os.path.join(outdir, "part%02d.mp4"))
+    parts = sorted(os.path.join(outdir, f) for f in os.listdir(outdir)
+                   if f.startswith("part") and f.endswith(".mp4"))
+    if not parts or any(os.path.getsize(x) > MAX_BYTES for x in parts):
+        raise TooBig()
+    log.info("split into %d parts", len(parts))
+    return parts
+
+
 async def make_compatible(path, outdir):
     """يتأكد إن الفيديو H.264 + yuv420p عشان يشتغل على أي موبايل، وإلا يحوله."""
     p = await asyncio.create_subprocess_exec(
@@ -143,6 +207,8 @@ async def make_compatible(path, outdir):
     log.info("video stream: %s", info)
     if info.startswith("h264,yuv420p"):
         return path
+    if os.path.getsize(path) > MAX_BYTES * 2:
+        raise TooBig()
     new = os.path.join(outdir, "fixed.mp4")
     await run_ffmpeg("-i", path, "-map", "0:v:0", "-map", "0:a:0?", "-c:v", "libx264",
                      "-preset", "veryfast", "-crf", "24", "-pix_fmt", "yuv420p",
@@ -482,13 +548,21 @@ async def process(m: Message, url: str, audio: bool = False):
                 height = None
             else:
                 path, info, height = await asyncio.to_thread(download_sync, url, tmp)
-        if not audio:
+        parts = None
+        if not audio and os.path.getsize(path) > MAX_BYTES:
+            await status.edit_text("الفيديو طويل، هقسمه أجزاء ✂️")
+            parts = await split_video(path, tmp)
+        elif not audio:
             path = await make_compatible(path, tmp)
         await status.edit_text("جاري الرفع... 📤")
         cap = (info.get("title") or "")[:200]
         if height:
             cap += f"\n(اتقللت الجودة لـ {height}p عشان حد تليجرام)"
-        if audio:
+        if parts:
+            for i, part in enumerate(parts, 1):
+                await m.answer_video(FSInputFile(part), caption=f"{cap}\nالجزء {i} من {len(parts)}"[:1000],
+                                     supports_streaming=True)
+        elif audio:
             await m.answer_audio(FSInputFile(path), title=(info.get("title") or "")[:60] or None,
                                  performer=(info.get("uploader") or "")[:60] or None,
                                  duration=int(info.get("duration") or 0) or None)
