@@ -75,6 +75,16 @@ def pick_video(outdir):
 
 def download_sync(url, outdir):
     """يرجع (مسار الملف، معلومات) أو يرمي استثناء."""
+    pre_opts = {"quiet": True, "no_warnings": True, "noplaylist": True, "socket_timeout": 30}
+    if COOKIES:
+        pre_opts["cookiefile"] = COOKIES
+    try:
+        with yt_dlp.YoutubeDL(pre_opts) as ydl:
+            pre = ydl.extract_info(url, download=False)
+    except Exception:
+        pre = None
+    if pre and (pre.get("duration") or 0) > LONG_SECS:
+        raise LongVideo()
     last_err = None
     for height in LADDER:
         for f in os.listdir(outdir):
@@ -169,6 +179,15 @@ class TooBig(Exception):
     pass
 
 
+class LongVideo(Exception):
+    pass
+
+
+LONG_SECS = 900          # أطول من 15 دقيقة: نحوله على أجزاء بجودة 480p
+PART_SECS = 420          # كل جزء 7 دقايق (حوالي 40MB)
+MAX_LONG_SECS = 4 * 3600
+
+
 async def split_video(path, outdir):
     """يقسم فيديو كبير لأجزاء كل جزء أقل من 50MB (من غير إعادة ترميز)."""
     p = await asyncio.create_subprocess_exec(
@@ -194,6 +213,100 @@ async def split_video(path, outdir):
         raise TooBig()
     log.info("split into %d parts", len(parts))
     return parts
+
+
+def probe_video(path):
+    import subprocess
+    r = subprocess.run(["ffprobe", "-v", "error", "-select_streams", "v:0", "-show_entries",
+                        "stream=width,height:format=duration", "-of", "default=nw=1", path],
+                       capture_output=True, text=True)
+    kv = dict(l.split("=", 1) for l in r.stdout.split() if "=" in l)
+    try:
+        return int(kv["width"]), int(kv["height"]), int(float(kv["duration"]))
+    except (KeyError, ValueError):
+        return None, None, None
+
+
+def stream_info(url):
+    opts = {"format": "bv*[height<=540]+ba/b[height<=540]/bv*+ba/b", "quiet": True,
+            "no_warnings": True, "noplaylist": True, "socket_timeout": 30}
+    if COOKIES:
+        opts["cookiefile"] = COOKIES
+    with yt_dlp.YoutubeDL(opts) as ydl:
+        return ydl.extract_info(url, download=False)
+
+
+async def stream_parts(m: Message, url, outdir):
+    """فيديو طويل: ffmpeg يقرأ من الرابط مباشرة ويحول لـ 480p H.264 ويقسمه أجزاء، ونبعت كل جزء أول ما يخلص."""
+    info = await asyncio.to_thread(stream_info, url)
+    dur = info.get("duration") or 0
+    if dur > MAX_LONG_SECS:
+        raise TooBig()
+    fmts = info.get("requested_formats") or [info]
+    args = []
+    for f in fmts:
+        hdr = "".join(f"{k}: {v}\r\n" for k, v in (f.get("http_headers") or {}).items())
+        args += ["-headers", hdr, "-reconnect", "1", "-reconnect_streamed", "1",
+                 "-reconnect_delay_max", "5", "-i", f["url"]]
+    if len(fmts) == 2:
+        args += ["-map", "0:v:0", "-map", "1:a:0"]
+    else:
+        args += ["-map", "0:v:0", "-map", "0:a:0?"]
+    vf = ("scale='if(gt(iw,ih),-2,min(480,iw))':'if(gt(iw,ih),min(480,ih),-2)',format=yuv420p")
+    args += ["-vf", vf, "-c:v", "libx264", "-preset", "veryfast", "-crf", "25",
+             "-maxrate", "700k", "-bufsize", "1400k", "-threads", "2",
+             "-c:a", "aac", "-b:a", "64k", "-ac", "2",
+             "-force_key_frames", f"expr:gte(t,n_forced*{PART_SECS})",
+             "-f", "segment", "-segment_time", str(PART_SECS), "-reset_timestamps", "1",
+             "-segment_format_options", "movflags=+faststart",
+             os.path.join(outdir, "part%03d.mp4")]
+    proc = await asyncio.create_subprocess_exec(
+        "ffmpeg", "-y", "-loglevel", "error", *args,
+        stdout=asyncio.subprocess.DEVNULL, stderr=asyncio.subprocess.PIPE)
+    err_task = asyncio.create_task(proc.stderr.read())
+    title = (info.get("title") or "")[:150]
+    total = max(1, -(-int(dur) // PART_SECS)) if dur else None
+    sent = 0
+    done = set()
+    started = time.time()
+
+    async def send_ready(final):
+        nonlocal sent
+        parts = sorted(f for f in os.listdir(outdir) if f.startswith("part") and f.endswith(".mp4"))
+        ready = parts if final else parts[:-1]
+        for f in ready:
+            if f in done:
+                continue
+            done.add(f)
+            p = os.path.join(outdir, f)
+            if os.path.getsize(p) < 1000:
+                continue
+            w, h, d = probe_video(p)
+            sent += 1
+            label = f"الجزء {sent}" + (f" من {total}" if total else "")
+            await m.answer_video(FSInputFile(p), caption=f"{title}\n{label}"[:1000],
+                                 width=w, height=h, duration=d, supports_streaming=True)
+            os.remove(p)
+
+    try:
+        while proc.returncode is None:
+            if time.time() - started > 3 * 3600:
+                proc.kill()
+                raise RuntimeError("timeout")
+            try:
+                await asyncio.wait_for(proc.wait(), timeout=5)
+            except asyncio.TimeoutError:
+                pass
+            await send_ready(False)
+        err = (await err_task).decode(errors="ignore")[-300:]
+        await send_ready(True)
+        if proc.returncode != 0 and sent == 0:
+            raise RuntimeError(err)
+        if proc.returncode != 0:
+            await m.answer("حصلت مشكلة في آخر الفيديو، الأجزاء اللي فوق هي اللي قدرت أحملها.")
+    finally:
+        if proc.returncode is None:
+            proc.kill()
 
 
 async def make_compatible(path, outdir):
@@ -547,7 +660,13 @@ async def process(m: Message, url: str, audio: bool = False):
                 path, info = await asyncio.to_thread(download_audio_sync, url, tmp)
                 height = None
             else:
-                path, info, height = await asyncio.to_thread(download_sync, url, tmp)
+                try:
+                    path, info, height = await asyncio.to_thread(download_sync, url, tmp)
+                except LongVideo:
+                    await status.edit_text("الفيديو طويل، هحمله وأقسمه أجزاء بجودة 480p. ممكن ياخد وقت ⏳")
+                    await stream_parts(m, url, tmp)
+                    await status.delete()
+                    return
         parts = None
         if not audio and os.path.getsize(path) > MAX_BYTES:
             await status.edit_text("الفيديو طويل، هقسمه أجزاء ✂️")
