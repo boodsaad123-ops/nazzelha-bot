@@ -16,7 +16,9 @@ ALLOWED = {int(x) for x in os.getenv("ALLOWED_USER_IDS", "").split(",") if x.str
 
 URL_RE = re.compile(r"https?://[^\s<>\"']+")
 SUPPORTED = re.compile(
-    r"(tiktok\.com|instagram\.com|facebook\.com|fb\.watch|fb\.com|youtube\.com|youtu\.be)", re.I)
+    r"(tiktok\.com|facebook\.com|fb\.watch|fb\.com)", re.I)
+DROPPED = re.compile(r"(instagram\.com|instagr\.am|youtube\.com|youtu\.be)", re.I)
+ONLY_MSG = "للأسف دلوقتي البوت بيحمّل من فيسبوك وتيك توك بس 🙏\nابعتلي رابط من واحد منهم وأنا أحمله فوراً"
 
 # أفضل جودة أولاً (h264 عشان يشتغل في تليجرام)، وبعدها نقلل الجودة لو الحجم كبير
 BEST = "bv*[vcodec^=avc1]+ba[ext=m4a]/b[vcodec^=avc1]/bv*+ba/b"
@@ -335,18 +337,12 @@ def explain(e):
     s = str(e).lower()
     if isinstance(e, TooBig):
         return "الفيديو كبير جداً حتى بأقل جودة، تليجرام مش بيسمح بأكتر من 50 ميجا 😕"
-    if "rate-limit" in s or "redirected to the login" in s:
-        return "إنستجرام مانع السيرفر مؤقتاً (مش معناها إن الفيديو خاص). جرب تاني بعد شوية 🙏"
-    if "sign in to confirm" in s or "not a bot" in s:
-        return "يوتيوب مانع السيرفر مؤقتاً. جرب تاني بعد شوية 🙏"
     if any(k in s for k in ("private", "login", "log in", "sign in", "cookies", "age-restricted", "restricted", "authentication")):
         return "الفيديو ده خاص أو محتاج تسجيل دخول، مقدرش أحمله 🔒"
     if any(k in s for k in ("unavailable", "not available", "removed", "deleted", "404", "does not exist", "no video")):
         return "الفيديو ده اتحذف أو مش متاح 🚫"
     if "unsupported url" in s:
-        return "الرابط ده مش مدعوم. ابعت رابط من تيك توك أو انستجرام أو فيسبوك أو يوتيوب."
-    if "sign in to confirm" in s or "bot" in s:
-        return "يوتيوب منع السيرفر مؤقتاً. جرب تاني بعد شوية."
+        return "الرابط ده مش مدعوم. ابعت رابط من تيك توك أو فيسبوك."
     return "حصلت مشكلة وأنا بحمل الفيديو. جرب تاني أو ابعت رابط تاني."
 
 
@@ -357,8 +353,8 @@ dp = Dispatcher()
 async def start(m: Message):
     await m.answer(
         "أهلاً! 👋\nابعتلي رابط فيديو من:\n"
-        "• تيك توك (من غير علامة مائية)\n• انستجرام (ريلز وبوستات)\n"
-        "• فيسبوك (فيديوهات وريلز)\n• يوتيوب\n\nتختار فيديو بأعلى جودة أو صوت MP3 ✨\n"
+        "• تيك توك (من غير علامة مائية)\n"
+        "• فيسبوك (فيديوهات وريلز)\n\nتختار فيديو بأعلى جودة أو صوت MP3 ✨\n"
         "وسلايد شو تيك توك (صور + أغنية) تاخده صور وأغنية أو فيديو واحد 🎞\nوكمان: ابعت صورة + ملف صوت وأنا أدمجهم في فيديو")
 
 
@@ -564,10 +560,13 @@ async def handle(m: Message):
     if ALLOWED and m.from_user.id not in ALLOWED:
         return
     urls = [u.rstrip(".,)") for u in URL_RE.findall(m.text)]
+    dropped = [u for u in urls if DROPPED.search(u)]
     urls = [u for u in urls if SUPPORTED.search(u)]
     if not urls:
-        if URL_RE.search(m.text):
-            await m.reply("الرابط ده مش مدعوم. ابعت رابط من تيك توك أو انستجرام أو فيسبوك أو يوتيوب.")
+        if dropped:
+            await m.reply(ONLY_MSG)
+        elif URL_RE.search(m.text):
+            await m.reply("الرابط ده مش مدعوم. ابعت رابط من تيك توك أو فيسبوك.")
         elif m.chat.type == "private":
             await m.reply("ابعتلي رابط فيديو 🔗\nأو ابعت صورة + ملف صوت وأنا أدمجهم في فيديو 🎞")
         return
@@ -769,9 +768,7 @@ async def process(m: Message, url: str, audio: bool = False):
 async def selftest():
     """بعد كل تشغيل: يجرب يوصل لمواقع من سيرفر Railway ويكتب النتيجة في اللوج (مفيش رسايل لحد)."""
     await asyncio.sleep(5)
-    tests = ["https://www.instagram.com/reel/DdwL3BOBScP/",
-             "https://www.facebook.com/facebook/videos/10153231379946729/",
-             "https://www.youtube.com/watch?v=jNQXAC9IVRw"]
+    tests = ["https://www.facebook.com/facebook/videos/10153231379946729/"]
     for u in tests:
         opts = {"quiet": True, "no_warnings": True, "skip_download": True, "socket_timeout": 30}
         if COOKIES:
@@ -796,6 +793,24 @@ async def selftest():
 async def main():
     bot = Bot(TOKEN, session=AiohttpSession(timeout=600))
     await bot.delete_webhook(drop_pending_updates=True)
+    try:
+        bad = re.compile(r"instagram|youtube|insta|انستجرام|إنستجرام|انستغرام|يوتيوب", re.I)
+        cur = [(await bot.get_my_name()).name,
+               (await bot.get_my_description()).description,
+               (await bot.get_my_short_description()).short_description]
+        log.info("PROFILE before: %r", cur)
+        if bad.search(cur[0] or ""):
+            await bot.set_my_name(name="نزّلها | فيسبوك وتيك توك")
+        if bad.search(cur[1] or "") or not cur[1]:
+            await bot.set_my_description(description="ابعتلي رابط فيديو من فيسبوك أو تيك توك وأنا أحمله لك بأعلى جودة، فيديو أو MP3 ✨ وسلايد شو تيك توك كمان 🎞")
+        if bad.search(cur[2] or "") or not cur[2]:
+            await bot.set_my_short_description(short_description="تحميل فيديوهات فيسبوك وتيك توك بأعلى جودة 🎬")
+        cur = [(await bot.get_my_name()).name,
+               (await bot.get_my_description()).description,
+               (await bot.get_my_short_description()).short_description]
+        log.info("PROFILE after: %r", cur)
+    except Exception as e:
+        log.info("PROFILE update failed: %s", e)
     if os.getenv("SELFTEST", "1") != "0":
         asyncio.create_task(selftest())
     await dp.start_polling(bot)
