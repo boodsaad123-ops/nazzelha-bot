@@ -5,6 +5,9 @@ Telegram bot: send a TikTok / Instagram / Facebook / YouTube link, get the video
 - Python 3.12, aiogram 3, yt-dlp, ffmpeg. Single file: `bot.py`.
 - Picks best quality (prefers H.264/MP4 so Telegram plays it inline). TikTok: yt-dlp's default pick is the non-watermarked stream.
 - Telegram bots can upload max 50MB. If the best file is bigger, the bot retries at 720p, 480p, 360p, 240p. If still too big, it says so.
+- Per link, buttons: best-quality video or MP3 audio only.
+- TikTok photo slideshows (/photo/ links): buttons for separate images + song, or one merged video (images + song). Uses the third-party tikwm.com API because yt-dlp does not support photo posts; if that service is down, this feature fails.
+- Send a photo + an audio file (any order) and the bot merges them into a video (static image + audio). Telegram limits bot downloads to 20MB per file.
 - Rate limit: 5 videos / 10 min per user, one at a time per user (edit `RATE_COUNT`, `RATE_WINDOW`).
 - Arabic UI. Private/deleted/unsupported links get a clear Arabic message.
 

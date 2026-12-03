@@ -1,11 +1,12 @@
-import asyncio, base64, logging, os, re, shutil, tempfile, time
+import aiohttp, asyncio, base64, logging, os, re, shutil, tempfile, time
 from collections import defaultdict, deque
 
 import yt_dlp
 from aiogram import Bot, Dispatcher, F
 from aiogram.client.session.aiohttp import AiohttpSession
 from aiogram.filters import CommandStart, Command
-from aiogram.types import FSInputFile, Message
+from aiogram.types import (CallbackQuery, InputMediaPhoto, FSInputFile, InlineKeyboardButton,
+                           InlineKeyboardMarkup, Message)
 
 TOKEN = os.environ["BOT_TOKEN"]
 MAX_BYTES = 49 * 1024 * 1024          # حد تليجرام للبوتات 50MB
@@ -92,6 +93,41 @@ def download_sync(url, outdir):
     raise TooBig()
 
 
+def download_audio_sync(url, outdir):
+    opts = {
+        "format": "ba/b",
+        "outtmpl": os.path.join(outdir, "a.%(ext)s"),
+        "noplaylist": True,
+        "quiet": True,
+        "no_warnings": True,
+        "max_filesize": 400 * 1024 * 1024,
+        "socket_timeout": 30,
+        "retries": 3,
+        "postprocessors": [{"key": "FFmpegExtractAudio", "preferredcodec": "mp3",
+                            "preferredquality": "192"}],
+    }
+    if COOKIES:
+        opts["cookiefile"] = COOKIES
+    with yt_dlp.YoutubeDL(opts) as ydl:
+        info = ydl.extract_info(url, download=True)
+    files = [f for f in os.listdir(outdir) if f.endswith(".mp3")]
+    if not files:
+        raise RuntimeError("no audio")
+    path = os.path.join(outdir, files[0])
+    if os.path.getsize(path) > MAX_BYTES:
+        raise TooBig()
+    return path, info
+
+
+async def run_ffmpeg(*args):
+    p = await asyncio.create_subprocess_exec(
+        "ffmpeg", "-y", "-loglevel", "error", *args,
+        stdout=asyncio.subprocess.DEVNULL, stderr=asyncio.subprocess.PIPE)
+    _, err = await p.communicate()
+    if p.returncode != 0:
+        raise RuntimeError(err.decode(errors="ignore")[-300:])
+
+
 class TooBig(Exception):
     pass
 
@@ -119,13 +155,140 @@ async def start(m: Message):
     await m.answer(
         "أهلاً! 👋\nابعتلي رابط فيديو من:\n"
         "• تيك توك (من غير علامة مائية)\n• انستجرام (ريلز وبوستات)\n"
-        "• فيسبوك (فيديوهات وريلز)\n• يوتيوب\n\nوأنا هبعتهولك بأعلى جودة ✨")
+        "• فيسبوك (فيديوهات وريلز)\n• يوتيوب\n\nتختار فيديو بأعلى جودة أو صوت MP3 ✨\n"
+        "وسلايد شو تيك توك (صور + أغنية) تاخده صور وأغنية أو فيديو واحد 🎞\nوكمان: ابعت صورة + ملف صوت وأنا أدمجهم في فيديو")
 
 
 @dp.message(Command("help"))
 async def help_(m: Message):
     await m.answer("ابعت أي رابط فيديو وأنا أحمله. لو الفيديو أكبر من 50 ميجا بقلل الجودة تلقائياً.\n"
                    f"الحد: {RATE_COUNT} فيديوهات كل {RATE_WINDOW // 60} دقائق.")
+
+
+
+# ---------- سلايد شو تيك توك (صور + أغنية) ----------
+TIKTOK = re.compile(r"(tiktok\.com)", re.I)
+UA = {"User-Agent": "Mozilla/5.0 (Linux; Android 13) AppleWebKit/537.36 Chrome/120 Mobile Safari/537.36"}
+
+
+async def resolve_url(url):
+    """يفك اللينكات القصيرة (vm.tiktok.com) عشان نعرف لو سلايد شو."""
+    try:
+        async with aiohttp.ClientSession(headers=UA, timeout=aiohttp.ClientTimeout(total=15)) as s:
+            async with s.get(url, allow_redirects=True) as r:
+                return str(r.url)
+    except Exception:
+        return url
+
+
+async def fetch_slideshow(url):
+    """يرجع (عنوان، [روابط الصور]، رابط الصوت) من خدمة tikwm. خدمة خارجية، ممكن تقف."""
+    api = "https://www.tikwm.com/api/"
+    async with aiohttp.ClientSession(headers=UA, timeout=aiohttp.ClientTimeout(total=30)) as s:
+        async with s.get(api, params={"url": url, "hd": 1}) as r:
+            data = (await r.json(content_type=None)).get("data") or {}
+    imgs = data.get("images") or []
+    if not imgs:
+        raise RuntimeError("no images")
+    music = data.get("music") or (data.get("music_info") or {}).get("play")
+    return (data.get("title") or ""), imgs, music
+
+
+async def fetch_file(session, url, path):
+    async with session.get(url) as r:
+        r.raise_for_status()
+        with open(path, "wb") as f:
+            async for chunk in r.content.iter_chunked(1 << 16):
+                f.write(chunk)
+
+
+async def audio_duration(path):
+    p = await asyncio.create_subprocess_exec(
+        "ffprobe", "-v", "error", "-show_entries", "format=duration", "-of", "csv=p=0", path,
+        stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.DEVNULL)
+    out, _ = await p.communicate()
+    try:
+        return float(out.decode().strip())
+    except ValueError:
+        return 0.0
+
+
+async def process_slideshow(m: Message, url: str, merge_video: bool):
+    status = await m.answer("جاري التحميل... ⏳")
+    tmp = tempfile.mkdtemp(prefix="sl_")
+    try:
+        title, imgs, music = await fetch_slideshow(url)
+        imgs = imgs[:35]
+        paths = []
+        async with aiohttp.ClientSession(headers=UA, timeout=aiohttp.ClientTimeout(total=120)) as s:
+            for i, u in enumerate(imgs):
+                p = os.path.join(tmp, f"{i:02d}.jpg")
+                await fetch_file(s, u, p)
+                paths.append(p)
+            audio = None
+            if music:
+                audio = os.path.join(tmp, "song.mp3")
+                try:
+                    await fetch_file(s, music, audio)
+                except Exception:
+                    audio = None
+        await status.edit_text("جاري الرفع... 📤" if not merge_video else "جاري الدمج... 🎞")
+        if merge_video:
+            dur = await audio_duration(audio) if audio else 0
+            per = min(6.0, max(2.5, (dur / len(paths)) if dur else 3.0))
+            lst = os.path.join(tmp, "list.txt")
+            with open(lst, "w") as f:
+                for p in paths:
+                    f.write(f"file '{p}'\nduration {per}\n")
+                f.write(f"file '{paths[-1]}'\n")
+            out = os.path.join(tmp, "out.mp4")
+            args = ["-f", "concat", "-safe", "0", "-i", lst]
+            if audio:
+                args += ["-i", audio]
+            args += ["-vf", "scale=720:1280:force_original_aspect_ratio=decrease,"
+                            "pad=720:1280:(ow-iw)/2:(oh-ih)/2:black,format=yuv420p,fps=25",
+                     "-c:v", "libx264", "-preset", "veryfast"]
+            if audio:
+                args += ["-c:a", "aac", "-b:a", "192k"]
+                args += ["-shortest"]
+            args += ["-movflags", "+faststart", out]
+            await run_ffmpeg(*args)
+            if os.path.getsize(out) > MAX_BYTES:
+                await status.edit_text("الفيديو الناتج كبير. جرب الملفات المنفصلة 😕")
+                return
+            await m.answer_video(FSInputFile(out), caption=title[:200] or None,
+                                 width=720, height=1280, supports_streaming=True)
+        else:
+            for i in range(0, len(paths), 10):
+                group = [InputMediaPhoto(media=FSInputFile(p)) for p in paths[i:i + 10]]
+                if i == 0 and title:
+                    group[0].caption = title[:200]
+                if len(group) == 1:
+                    await m.answer_photo(group[0].media, caption=group[0].caption)
+                else:
+                    await m.answer_media_group(group)
+            if audio and os.path.getsize(audio) <= MAX_BYTES:
+                await m.answer_audio(FSInputFile(audio), title=(title or "TikTok")[:60])
+        await status.delete()
+    except Exception as e:
+        log.warning("slideshow failed %s: %s", url, e)
+        await status.edit_text("معرفتش أحمل السلايد شو ده. ممكن يكون خاص أو الخدمة واقفة مؤقتاً. جرب تاني بعد شوية.")
+    finally:
+        shutil.rmtree(tmp, ignore_errors=True)
+
+
+pending_links = {}            # id -> (user_id, url, time)
+pending_media = {}            # user_id -> {"photo": (file_id, t), "audio": (file_id, t, dur)}
+MEDIA_TTL = 600
+
+
+def cleanup_pending():
+    now = time.time()
+    for k in [k for k, v in pending_links.items() if now - v[2] > 3600]:
+        pending_links.pop(k, None)
+    for u in [u for u, v in pending_media.items()
+              if all(now - x[1] > MEDIA_TTL for x in v.values())]:
+        pending_media.pop(u, None)
 
 
 @dp.message(F.text)
@@ -138,42 +301,160 @@ async def handle(m: Message):
         if URL_RE.search(m.text):
             await m.reply("الرابط ده مش مدعوم. ابعت رابط من تيك توك أو انستجرام أو فيسبوك أو يوتيوب.")
         elif m.chat.type == "private":
-            await m.reply("ابعتلي رابط فيديو 🔗")
+            await m.reply("ابعتلي رابط فيديو 🔗\nأو ابعت صورة + ملف صوت وأنا أدمجهم في فيديو 🎞")
         return
-    uid = m.from_user.id
+    cleanup_pending()
+    for url in urls[:3]:
+        if TIKTOK.search(url):
+            url = await resolve_url(url)
+        key = f"{m.message_id}{abs(hash(url)) % 10000}"
+        pending_links[key] = (m.from_user.id, url, time.time())
+        if "/photo/" in url:
+            row = [InlineKeyboardButton(text="🖼 صور + أغنية (ملفات)", callback_data=f"s:{key}"),
+                   InlineKeyboardButton(text="🎞 فيديو سلايد شو", callback_data=f"m:{key}")]
+            text = "ده سلايد شو (صور + أغنية). عايزه إزاي؟"
+        else:
+            row = [InlineKeyboardButton(text="🎬 فيديو بأعلى جودة", callback_data=f"v:{key}"),
+                   InlineKeyboardButton(text="🎵 صوت فقط (MP3)", callback_data=f"a:{key}")]
+            text = "عايز تنزّل إيه؟"
+        await m.reply(text, reply_markup=InlineKeyboardMarkup(inline_keyboard=[row]))
+
+
+@dp.callback_query(F.data.regexp(r"^[vasm]:"))
+async def choose(cb: CallbackQuery):
+    mode, key = cb.data.split(":", 1)
+    item = pending_links.get(key)
+    if not item or item[0] != cb.from_user.id:
+        await cb.answer("الطلب ده انتهى، ابعت الرابط تاني", show_alert=True)
+        return
+    uid = cb.from_user.id
     if uid in busy:
-        await m.reply("استنى لما الفيديو الحالي يخلص ⏳")
+        await cb.answer("استنى لما الحالي يخلص ⏳", show_alert=True)
         return
     ok, wait = rate_ok(uid)
     if not ok:
-        await m.reply(f"كتر الطلبات. جرب تاني بعد {wait} دقيقة ⏳")
+        await cb.answer(f"كتر الطلبات. جرب بعد {wait} دقيقة ⏳", show_alert=True)
         return
+    pending_links.pop(key, None)
+    await cb.answer()
+    try:
+        await cb.message.edit_reply_markup(reply_markup=None)
+    except Exception:
+        pass
     busy.add(uid)
     try:
-        for url in urls[:3]:
-            await process(m, url)
+        if mode in ("s", "m"):
+            await process_slideshow(cb.message, item[1], merge_video=(mode == "m"))
+        else:
+            await process(cb.message, item[1], audio=(mode == "a"))
     finally:
         busy.discard(uid)
 
 
-async def process(m: Message, url: str):
-    status = await m.reply("جاري التحميل... ⏳")
+# ---------- صورة + صوت = فيديو ----------
+@dp.message(F.photo | F.audio | F.voice | F.document)
+async def media(m: Message):
+    if ALLOWED and m.from_user.id not in ALLOWED:
+        return
+    uid = m.from_user.id
+    slot = pending_media.setdefault(uid, {})
+    now = time.time()
+    if m.photo:
+        slot["photo"] = (m.photo[-1].file_id, now)
+    elif m.audio:
+        slot["audio"] = (m.audio.file_id, now, m.audio.duration or 0)
+    elif m.voice:
+        slot["audio"] = (m.voice.file_id, now, m.voice.duration or 0)
+    elif m.document and (m.document.mime_type or "").startswith("image/"):
+        slot["photo"] = (m.document.file_id, now)
+    elif m.document and (m.document.mime_type or "").startswith("audio/"):
+        slot["audio"] = (m.document.file_id, now, 0)
+    else:
+        return
+    for k in list(slot):
+        if now - slot[k][1] > MEDIA_TTL:
+            slot.pop(k)
+    if "photo" in slot and "audio" not in slot:
+        await m.reply("تمام استلمت الصورة 🖼 ابعت ملف الصوت دلوقتي.")
+    elif "audio" in slot and "photo" not in slot:
+        await m.reply("تمام استلمت الصوت 🎧 ابعت الصورة دلوقتي.")
+    else:
+        photo, audio = slot.pop("photo"), slot.pop("audio")
+        if uid in busy:
+            slot["photo"], slot["audio"] = photo, audio
+            await m.reply("استنى لما الحالي يخلص ⏳")
+            return
+        ok, wait = rate_ok(uid)
+        if not ok:
+            slot["photo"], slot["audio"] = photo, audio
+            await m.reply(f"كتر الطلبات. جرب تاني بعد {wait} دقيقة ⏳")
+            return
+        busy.add(uid)
+        try:
+            await merge(m, photo[0], audio[0], audio[2])
+        finally:
+            busy.discard(uid)
+
+
+async def merge(m: Message, photo_id, audio_id, dur):
+    status = await m.reply("جاري الدمج... ⏳")
+    tmp = tempfile.mkdtemp(prefix="mrg_")
+    try:
+        img, aud, out = (os.path.join(tmp, n) for n in ("img", "aud", "out.mp4"))
+        await m.bot.download(photo_id, destination=img)
+        await m.bot.download(audio_id, destination=aud)
+        total = await audio_duration(aud)
+        if total <= 0 or total > 1800:
+            await status.edit_text("معرفتش أقرأ ملف الصوت أو هو أطول من 30 دقيقة.")
+            return
+        await run_ffmpeg("-loop", "1", "-framerate", "2", "-i", img, "-i", aud,
+                         "-t", f"{total:.2f}",
+                         "-c:v", "libx264", "-tune", "stillimage", "-preset", "veryfast",
+                         "-pix_fmt", "yuv420p",
+                         "-vf", "scale=trunc(min(iw\\,1280)/2)*2:-2",
+                         "-c:a", "aac", "-b:a", "192k", "-shortest",
+                         "-movflags", "+faststart", out)
+        if os.path.getsize(out) > MAX_BYTES:
+            await status.edit_text("الفيديو الناتج أكبر من 50 ميجا. جرب ملف صوت أقصر 😕")
+            return
+        await m.reply_video(FSInputFile(out), supports_streaming=True)
+        await status.delete()
+    except Exception as e:
+        log.warning("merge failed: %s", e)
+        msg = "ملف كبير. تليجرام بيسمح للبوت يستقبل ملفات لحد 20 ميجا بس." if "too big" in str(e).lower() \
+            else "معرفتش أدمج الملفين. اتأكد إنهم صورة وملف صوت عاديين وجرب تاني."
+        await status.edit_text(msg)
+    finally:
+        shutil.rmtree(tmp, ignore_errors=True)
+
+
+async def process(m: Message, url: str, audio: bool = False):
+    status = await m.answer("جاري التحميل... ⏳")
     tmp = tempfile.mkdtemp(prefix="vid_")
     try:
         async with sem:
-            path, info, height = await asyncio.to_thread(download_sync, url, tmp)
+            if audio:
+                path, info = await asyncio.to_thread(download_audio_sync, url, tmp)
+                height = None
+            else:
+                path, info, height = await asyncio.to_thread(download_sync, url, tmp)
         await status.edit_text("جاري الرفع... 📤")
         cap = (info.get("title") or "")[:200]
         if height:
             cap += f"\n(اتقللت الجودة لـ {height}p عشان حد تليجرام)"
-        try:
-            await m.reply_video(FSInputFile(path), caption=cap or None,
-                                duration=int(info.get("duration") or 0) or None,
-                                width=info.get("width"), height=info.get("height"),
-                                supports_streaming=True)
-        except Exception:
-            log.exception("send_video failed, trying document")
-            await m.reply_document(FSInputFile(path), caption=cap or None)
+        if audio:
+            await m.answer_audio(FSInputFile(path), title=(info.get("title") or "")[:60] or None,
+                                 performer=(info.get("uploader") or "")[:60] or None,
+                                 duration=int(info.get("duration") or 0) or None)
+        else:
+            try:
+                await m.answer_video(FSInputFile(path), caption=cap or None,
+                                     duration=int(info.get("duration") or 0) or None,
+                                     width=info.get("width"), height=info.get("height"),
+                                     supports_streaming=True)
+            except Exception:
+                log.exception("send_video failed, trying document")
+                await m.answer_document(FSInputFile(path), caption=cap or None)
         await status.delete()
     except Exception as e:
         log.warning("failed %s: %s", url, e)
