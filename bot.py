@@ -380,12 +380,47 @@ async def resolve_url(url):
         return url
 
 
+class NoImages(Exception):
+    pass
+
+
+async def fetch_slideshow_page(url):
+    """يقرأ بيانات السلايد شو مباشرة من صفحة تيك توك (من غير خدمة خارجية)."""
+    import json
+    h = {"User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 Chrome/124 Safari/537.36",
+         "Accept-Language": "en-US,en;q=0.9"}
+    async with aiohttp.ClientSession(headers=h, timeout=aiohttp.ClientTimeout(total=30)) as s:
+        async with s.get(url, allow_redirects=True) as r:
+            html = await r.text()
+    mt = re.search(r'<script id="__UNIVERSAL_DATA_FOR_REHYDRATION__"[^>]*>(.*?)</script>', html, re.S)
+    if not mt:
+        raise RuntimeError("no page data")
+    scope = json.loads(mt.group(1)).get("__DEFAULT_SCOPE__", {})
+    it = ((scope.get("webapp.video-detail") or {}).get("itemInfo") or {}).get("itemStruct") or {}
+    if not it:
+        raise RuntimeError("no item data")
+    imgs = [i["imageURL"]["urlList"][0] for i in (it.get("imagePost") or {}).get("images", [])]
+    if not imgs:
+        raise NoImages()
+    return it.get("desc") or "", imgs, (it.get("music") or {}).get("playUrl")
+
+
 async def fetch_slideshow(url):
+    try:
+        return await fetch_slideshow_page(url)
+    except NoImages:
+        raise RuntimeError("no images")
+    except Exception as e:
+        log.info("page scrape failed (%s), trying tikwm", str(e)[:100])
+    return await fetch_slideshow_tikwm(url)
+
+
+async def fetch_slideshow_tikwm(url):
     """يرجع (عنوان، [روابط الصور]، رابط الصوت) من خدمة tikwm. خدمة خارجية، ممكن تقف."""
     api = "https://www.tikwm.com/api/"
     async with aiohttp.ClientSession(headers=UA, timeout=aiohttp.ClientTimeout(total=30)) as s:
         async with s.get(api, params={"url": url, "hd": 1}) as r:
-            data = (await r.json(content_type=None)).get("data") or {}
+            data = ((await r.json(content_type=None)) or {}).get("data") or {}
     imgs = data.get("images") or []
     if not imgs:
         raise RuntimeError("no images")
@@ -394,11 +429,21 @@ async def fetch_slideshow(url):
 
 
 async def fetch_file(session, url, path):
-    async with session.get(url) as r:
-        r.raise_for_status()
-        with open(path, "wb") as f:
-            async for chunk in r.content.iter_chunked(1 << 16):
-                f.write(chunk)
+    last = None
+    for attempt in range(3):
+        try:
+            from yarl import URL
+            async with session.get(URL(url, encoded=True)) as r:
+                r.raise_for_status()
+                with open(path, "wb") as f:
+                    async for chunk in r.content.iter_chunked(1 << 16):
+                        f.write(chunk)
+            return
+        except Exception as e:
+            last = e
+            log.info("fetch_file attempt %d failed: %s", attempt + 1, str(e)[:100])
+            await asyncio.sleep(1.5)
+    raise last
 
 
 async def audio_duration(path):
@@ -419,22 +464,28 @@ async def process_slideshow(m: Message, url: str, merge_video: bool, data=None, 
         title, imgs, music = data or await fetch_slideshow(url)
         imgs = imgs[:35]
         paths = []
-        async with aiohttp.ClientSession(headers=UA, timeout=aiohttp.ClientTimeout(total=120)) as s:
+        async with aiohttp.ClientSession(headers={**UA, "Referer": "https://www.tiktok.com/"},
+                                         timeout=aiohttp.ClientTimeout(total=120)) as s:
             for i, u in enumerate(imgs):
                 p = os.path.join(tmp, f"{i:02d}.jpg")
                 await fetch_file(s, u, p)
                 paths.append(p)
             audio = None
             if music:
+                raw = os.path.join(tmp, "song_raw")
                 audio = os.path.join(tmp, "song.mp3")
                 try:
-                    await fetch_file(s, music, audio)
+                    await fetch_file(s, music, raw)
+                    try:
+                        await run_ffmpeg("-i", raw, "-vn", "-c:a", "libmp3lame", "-b:a", "192k", audio)
+                    except Exception:
+                        shutil.copy(raw, audio)
                 except Exception:
                     audio = None
         await status.edit_text("جاري الرفع... 📤" if not merge_video else "جاري الدمج... 🎞")
         if merge_video:
             dur = await audio_duration(audio) if audio else 0
-            per = min(6.0, max(2.5, (dur / len(paths)) if dur else 3.0))
+            per = min(15.0, max(2.5, (dur / len(paths)) if dur else 3.0))
             lst = os.path.join(tmp, "list.txt")
             with open(lst, "w") as f:
                 for p in paths:
