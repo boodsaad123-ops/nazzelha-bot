@@ -132,6 +132,26 @@ class TooBig(Exception):
     pass
 
 
+async def make_compatible(path, outdir):
+    """يتأكد إن الفيديو H.264 + yuv420p عشان يشتغل على أي موبايل، وإلا يحوله."""
+    p = await asyncio.create_subprocess_exec(
+        "ffprobe", "-v", "error", "-select_streams", "v:0", "-show_entries",
+        "stream=codec_name,pix_fmt", "-of", "csv=p=0", path,
+        stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.DEVNULL)
+    out, _ = await p.communicate()
+    info = out.decode().strip()
+    log.info("video stream: %s", info)
+    if info.startswith("h264,yuv420p"):
+        return path
+    new = os.path.join(outdir, "fixed.mp4")
+    await run_ffmpeg("-i", path, "-map", "0:v:0", "-map", "0:a:0?", "-c:v", "libx264",
+                     "-preset", "veryfast", "-crf", "24", "-pix_fmt", "yuv420p",
+                     "-c:a", "aac", "-b:a", "160k", "-movflags", "+faststart", new)
+    if os.path.getsize(new) > MAX_BYTES:
+        raise TooBig()
+    return new
+
+
 def explain(e):
     s = str(e).lower()
     if isinstance(e, TooBig):
@@ -462,6 +482,8 @@ async def process(m: Message, url: str, audio: bool = False):
                 height = None
             else:
                 path, info, height = await asyncio.to_thread(download_sync, url, tmp)
+        if not audio:
+            path = await make_compatible(path, tmp)
         await status.edit_text("جاري الرفع... 📤")
         cap = (info.get("title") or "")[:200]
         if height:
