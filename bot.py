@@ -335,7 +335,11 @@ def explain(e):
     s = str(e).lower()
     if isinstance(e, TooBig):
         return "الفيديو كبير جداً حتى بأقل جودة، تليجرام مش بيسمح بأكتر من 50 ميجا 😕"
-    if any(k in s for k in ("private", "login", "log in", "sign in", "cookies", "age", "restricted", "authentication")):
+    if "rate-limit" in s or "redirected to the login" in s:
+        return "إنستجرام مانع السيرفر مؤقتاً (مش معناها إن الفيديو خاص). جرب تاني بعد شوية 🙏"
+    if "sign in to confirm" in s or "not a bot" in s:
+        return "يوتيوب مانع السيرفر مؤقتاً. جرب تاني بعد شوية 🙏"
+    if any(k in s for k in ("private", "login", "log in", "sign in", "cookies", "age-restricted", "restricted", "authentication")):
         return "الفيديو ده خاص أو محتاج تسجيل دخول، مقدرش أحمله 🔒"
     if any(k in s for k in ("unavailable", "not available", "removed", "deleted", "404", "does not exist", "no video")):
         return "الفيديو ده اتحذف أو مش متاح 🚫"
@@ -384,6 +388,9 @@ class NoImages(Exception):
     pass
 
 
+ALT_URLS = {}   # رابط صورة -> روابط بديلة من CDN تاني
+
+
 async def fetch_slideshow_page(url):
     """يقرأ بيانات السلايد شو مباشرة من صفحة تيك توك (من غير خدمة خارجية)."""
     import json
@@ -399,7 +406,11 @@ async def fetch_slideshow_page(url):
     it = ((scope.get("webapp.video-detail") or {}).get("itemInfo") or {}).get("itemStruct") or {}
     if not it:
         raise RuntimeError("no item data")
-    imgs = [i["imageURL"]["urlList"][0] for i in (it.get("imagePost") or {}).get("images", [])]
+    imgs = []
+    for i in (it.get("imagePost") or {}).get("images", []):
+        ul = i["imageURL"]["urlList"]
+        imgs.append(ul[0])
+        ALT_URLS[ul[0]] = ul[1:]
     if not imgs:
         raise NoImages()
     return it.get("desc") or "", imgs, (it.get("music") or {}).get("playUrl")
@@ -430,10 +441,12 @@ async def fetch_slideshow_tikwm(url):
 
 async def fetch_file(session, url, path):
     last = None
-    for attempt in range(3):
+    from yarl import URL
+    cands = [url] + list(ALT_URLS.get(url, []))
+    for attempt in range(max(3, len(cands) + 1)):
+        cur = cands[attempt % len(cands)]
         try:
-            from yarl import URL
-            async with session.get(URL(url, encoded=True)) as r:
+            async with session.get(URL(cur, encoded=True)) as r:
                 r.raise_for_status()
                 with open(path, "wb") as f:
                     async for chunk in r.content.iter_chunked(1 << 16):
@@ -753,9 +766,38 @@ async def process(m: Message, url: str, audio: bool = False):
         shutil.rmtree(tmp, ignore_errors=True)
 
 
+async def selftest():
+    """بعد كل تشغيل: يجرب يوصل لمواقع من سيرفر Railway ويكتب النتيجة في اللوج (مفيش رسايل لحد)."""
+    await asyncio.sleep(5)
+    tests = ["https://www.instagram.com/reel/DdwL3BOBScP/",
+             "https://www.facebook.com/facebook/videos/10153231379946729/",
+             "https://www.youtube.com/watch?v=jNQXAC9IVRw"]
+    for u in tests:
+        opts = {"quiet": True, "no_warnings": True, "skip_download": True, "socket_timeout": 30}
+        if COOKIES:
+            opts["cookiefile"] = COOKIES
+        try:
+            def run(u=u, opts=opts):
+                with yt_dlp.YoutubeDL(opts) as ydl:
+                    return ydl.extract_info(u, download=False)
+            info = await asyncio.to_thread(run)
+            log.info("SELFTEST ok %s formats=%d", u, len(info.get("formats") or []))
+        except Exception as e:
+            log.info("SELFTEST FAIL %s: %s", u, str(e)[:160])
+    try:
+        d = await fetch_slideshow("https://www.tiktok.com/@/video/7714672583509150983")
+        async with aiohttp.ClientSession(headers={**UA, "Referer": "https://www.tiktok.com/"}) as s:
+            await fetch_file(s, d[1][0], "/tmp/selftest.jpg")
+        log.info("SELFTEST ok tiktok slideshow (%d images)", len(d[1]))
+    except Exception as e:
+        log.info("SELFTEST FAIL tiktok slideshow: %s", str(e)[:160])
+
+
 async def main():
     bot = Bot(TOKEN, session=AiohttpSession(timeout=600))
     await bot.delete_webhook(drop_pending_updates=True)
+    if os.getenv("SELFTEST", "1") != "0":
+        asyncio.create_task(selftest())
     await dp.start_polling(bot)
 
 
