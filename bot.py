@@ -260,9 +260,8 @@ async def process_slideshow(m: Message, url: str, merge_video: bool, data=None, 
                                  width=720, height=1280, supports_streaming=True)
         else:
             for i in range(0, len(paths), 10):
-                group = [InputMediaPhoto(media=FSInputFile(p)) for p in paths[i:i + 10]]
-                if i == 0 and title:
-                    group[0].caption = title[:200]
+                group = [InputMediaPhoto(media=FSInputFile(p), caption=(title[:200] if (i == 0 and j == 0 and title) else None))
+                         for j, p in enumerate(paths[i:i + 10])]
                 if len(group) == 1:
                     await m.answer_photo(group[0].media, caption=group[0].caption)
                 else:
