@@ -213,11 +213,11 @@ async def audio_duration(path):
         return 0.0
 
 
-async def process_slideshow(m: Message, url: str, merge_video: bool):
+async def process_slideshow(m: Message, url: str, merge_video: bool, data=None, offer_key=None):
     status = await m.answer("جاري التحميل... ⏳")
     tmp = tempfile.mkdtemp(prefix="sl_")
     try:
-        title, imgs, music = await fetch_slideshow(url)
+        title, imgs, music = data or await fetch_slideshow(url)
         imgs = imgs[:35]
         paths = []
         async with aiohttp.ClientSession(headers=UA, timeout=aiohttp.ClientTimeout(total=120)) as s:
@@ -267,8 +267,14 @@ async def process_slideshow(m: Message, url: str, merge_video: bool):
                     await m.answer_photo(group[0].media, caption=group[0].caption)
                 else:
                     await m.answer_media_group(group)
+            kb = None
+            if offer_key:
+                kb = InlineKeyboardMarkup(inline_keyboard=[[InlineKeyboardButton(
+                    text="حوّلهم لفيديو 🎬", callback_data=f"m:{offer_key}")]])
             if audio and os.path.getsize(audio) <= MAX_BYTES:
-                await m.answer_audio(FSInputFile(audio), title=(title or "TikTok")[:60])
+                await m.answer_audio(FSInputFile(audio), title=(title or "TikTok")[:60], reply_markup=kb)
+            elif kb:
+                await m.answer("تحب أحوّلهم لفيديو؟", reply_markup=kb)
         await status.delete()
     except Exception as e:
         log.warning("slideshow failed %s: %s", url, e)
@@ -309,14 +315,33 @@ async def handle(m: Message):
             url = await resolve_url(url)
         key = f"{m.message_id}{abs(hash(url)) % 10000}"
         pending_links[key] = (m.from_user.id, url, time.time())
-        if "/photo/" in url:
-            row = [InlineKeyboardButton(text="🖼 صور + أغنية (ملفات)", callback_data=f"s:{key}"),
-                   InlineKeyboardButton(text="🎞 فيديو سلايد شو", callback_data=f"m:{key}")]
-            text = "ده سلايد شو (صور + أغنية). عايزه إزاي؟"
-        else:
-            row = [InlineKeyboardButton(text="🎬 فيديو بأعلى جودة", callback_data=f"v:{key}"),
-                   InlineKeyboardButton(text="🎵 صوت فقط (MP3)", callback_data=f"a:{key}")]
-            text = "عايز تنزّل إيه؟"
+        slide = None
+        if TIKTOK.search(url):
+            try:
+                slide = await fetch_slideshow(url)
+            except Exception:
+                slide = None
+            if slide is None and "/photo/" in url:
+                await m.reply("معرفتش أجيب السلايد شو ده دلوقتي. جرب تاني بعد شوية.")
+                continue
+        if slide:
+            uid = m.from_user.id
+            if uid in busy:
+                await m.reply("استنى لما الحالي يخلص ⏳")
+                continue
+            ok, wait = rate_ok(uid)
+            if not ok:
+                await m.reply(f"كتر الطلبات. جرب بعد {wait} دقيقة ⏳")
+                continue
+            busy.add(uid)
+            try:
+                await process_slideshow(m, url, merge_video=False, data=slide, offer_key=key)
+            finally:
+                busy.discard(uid)
+            continue
+        row = [InlineKeyboardButton(text="🎬 فيديو بأعلى جودة", callback_data=f"v:{key}"),
+               InlineKeyboardButton(text="🎵 صوت فقط (MP3)", callback_data=f"a:{key}")]
+        text = "عايز تنزّل إيه؟"
         await m.reply(text, reply_markup=InlineKeyboardMarkup(inline_keyboard=[row]))
 
 
